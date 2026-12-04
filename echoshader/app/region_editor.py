@@ -90,11 +90,30 @@ def _poly(region, vertical, color, *, selected=False):
         fill_color=color,
         fill_alpha=0.08 if selected else 0.0,
         line_width=3 if selected else 1.5,
+        line_dash="solid" if selected else "dashed",
     )
 
 
 def _overlay(plot, layer):
     return layer if plot is None else plot * layer
+
+
+def _region_label(region, vertical, color, data=None):
+    xs, ys = region.xs, region.ys
+    if data and len(data.get("xs", [])) == len(data.get("ys", [])) == 1:
+        xs = np.asarray(data["xs"][0], dtype=float)
+        ys = np.asarray(data["ys"][0], dtype=float)
+    rows = []
+    if len(xs) >= 3 and len(xs) == len(ys) and np.isfinite(xs).all() and np.isfinite(ys).all():
+        label = f"{region.region_id} — {region.name}" if region.name else str(region.region_id)
+        rows = [(float(xs.min() + (xs.max() - xs.min()) / 2), float(ys.min()), label)]
+    return hv.Labels(rows, kdims=["ping_time", vertical], vdims=["label"]).opts(
+        text_color=color,
+        text_font_size="10pt",
+        text_align="center",
+        text_baseline="bottom",
+        apply_ranges=False,
+    )
 
 
 def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=1200):
@@ -244,7 +263,7 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
     back = pn.widgets.Button(name="◀ Transect")
     forward = pn.widgets.Button(name="Transect ▶")
     window_caption = pn.pane.Markdown("")
-    pending = {"stream": None, "mode": None, "region_id": None}
+    pending = {"stream": None, "edit_stream": None, "mode": None, "region_id": None}
     suppress = [False]
 
     def all_ids():
@@ -334,13 +353,13 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
         replace_ids.visible = drawing
         if event.new != "Browse" and viewing.value == "Original":
             viewing.value = "Modified"
-        pending.update(stream=None, mode=None, region_id=None)
+        pending.update(stream=None, edit_stream=None, mode=None, region_id=None)
         if event.new == "Browse":
             status.object = "**Browse:** view regions and move along the transect; no editing."
         elif event.new == "Edit vertices":
             status.object = "**Edit vertices:** select/hold the working polygon and drag its vertices; click Apply to Modified."
         else:
-            status.object = "**Draw new:** use the polygon-draw toolbar tool; double-click to finish, then Apply to Modified."
+            status.object = "**Draw new:** draw and double-click to finish; choose the vertex-edit tool to adjust the draft, then Apply to Modified."
 
     mode.param.watch(on_mode, "value")
 
@@ -391,7 +410,7 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
 
     def on_cancel(event):
         mode.value = "Browse"
-        pending.update(stream=None, mode=None, region_id=None)
+        pending.update(stream=None, edit_stream=None, mode=None, region_id=None)
         status.object = "Editing cancelled; no working-copy changes applied."
 
     def on_save(event):
@@ -431,7 +450,7 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
         removed.update(deleted)
         next_id[0] = max(next_id[0], rid + 1)
         replace_ids.value = []
-        pending.update(stream=None, mode=None, region_id=None)
+        pending.update(stream=None, edit_stream=None, mode=None, region_id=None)
         mode.value = "Browse"
         update_selector(keep=rid)
         jump_to_region(rid)
@@ -491,6 +510,7 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
                 ) or r.xs.min() > ds_times[window_stop - 1].astype("datetime64[ms]").astype(float):
                     continue
                 overlay = _overlay(overlay, _poly(r, vertical, orig_col, selected=key == rid))
+                overlay = overlay * _region_label(r, vertical, orig_col)
         if mod_on:
             for key, r in working.items():
                 if key in removed:
@@ -502,7 +522,8 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
                 ) or r.xs.min() > ds_times[window_stop - 1].astype("datetime64[ms]").astype(float):
                     continue
                 overlay = _overlay(overlay, _poly(r, vertical, mod_col, selected=key == rid))
-        pending.update(stream=None, mode=None, region_id=None)
+                overlay = overlay * _region_label(r, vertical, mod_col)
+        pending.update(stream=None, edit_stream=None, mode=None, region_id=None)
         if (
             action == "Edit vertices"
             and active == "Modified"
@@ -519,6 +540,10 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
             )
             pending.update(stream=stream, mode=action, region_id=rid)
             overlay = overlay * editable
+            overlay = overlay * hv.DynamicMap(
+                lambda data: _region_label(working[rid], vertical, mod_col, data),
+                streams=[stream],
+            )
         elif action == "Draw new" and active == "Modified":
             drawing = hv.Polygons([], kdims=["ping_time", vertical], vdims=["region_id"]).opts(
                 line_color=mod_col,
@@ -526,12 +551,28 @@ def build_region_editor(*, ds, root, config, max_pings=500, max_range_samples=12
                 fill_alpha=0.12,
                 active_tools=["poly_draw"],
             )
-            stream = PolyDraw(source=drawing, drag=True, num_objects=1, show_vertices=True)
-            pending.update(stream=stream, mode=action, region_id=None)
+            stream = PolyDraw(source=drawing, drag=False, num_objects=1, show_vertices=True)
+            edit_stream = PolyEdit(
+                source=drawing,
+                shared=False,
+                vertex_style={"size": 10, "color": "white", "line_color": mod_col},
+            )
+            edit_stream.add_subscriber(lambda data: stream.event(data=data))
+            pending.update(stream=stream, edit_stream=edit_stream, mode=action, region_id=None)
             overlay = overlay * drawing
+            overlay = overlay * hv.DynamicMap(
+                lambda data: _region_label(
+                    Region(next_id[0], name_input.value, np.array([]), np.array([])),
+                    vertical,
+                    mod_col,
+                    data,
+                ),
+                streams=[stream],
+            )
         # Current region remains visible in Original mode, even when Modified removed it.
         if orig_on and rid in original and active == "Original" and action != "Draw new":
             overlay = overlay * _poly(original[rid], vertical, orig_col, selected=True)
+            overlay = overlay * _region_label(original[rid], vertical, orig_col)
         plot = overlay.opts(
             width=1100,
             height=550,

@@ -7,7 +7,7 @@ data:
   survey:
     type: zarr
     path: data/ds_second_WT_MVBS.zarr
-    label: Transect 53 - 2019
+    label: Example transect
 
 navigation:
   max_pings: 500
